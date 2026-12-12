@@ -3,7 +3,8 @@
 Implements:
 1. Ripple Scan & Domino Audit (`scan_sources` / `scan_workspace`):
    - Python AST import, call-signature, and field-reference extraction
-   - JSON Schema / OpenAPI / config binding extraction
+   - TypeScript interface + import extraction (.ts / .tsx)
+   - JSON Schema / OpenAPI v3.1 component schema / config binding extraction
    - JointDependency hypergraph construction
    - Tarjan's Strongly Connected Components (SCC) condensation
 2. Blast Radius (`compute_impact`):
@@ -24,6 +25,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import posixpath
 import random
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, field
@@ -33,11 +35,15 @@ from typing import Any
 
 from .policy import BrakeDecision, PolicyConfig, evaluate_brake_pedal
 
+_SOURCE_MODULE_KINDS = frozenset({"python_module", "typescript_module"})
+_TS_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".d.ts")
+_OPENAPI_V31_PREFIX = "3.1"
+
 
 @dataclass
 class DependencyNode:
     node_id: str
-    kind: str  # python_module | schema_contract | config | test_suite
+    kind: str  # python_module | typescript_module | schema_contract | config | test_suite
     owner: str = "unassigned"
     criticality: float = 0.5
     fields: list[str] = field(default_factory=list)
@@ -204,15 +210,380 @@ class _PythonAstVisitor(ast.NodeVisitor):
         return ""
 
 
+_TS_QUOTES = ("'", '"', "`")
+
+
+def _ts_ident_start(ch: str) -> bool:
+    return ch == "_" or ch == "$" or ch.isalpha()
+
+
+def _ts_ident_part(ch: str) -> bool:
+    return ch == "_" or ch == "$" or ch.isalnum()
+
+
+def _ts_tokens(text: str) -> list[tuple[str, int]]:
+    """Tokenize TypeScript source into (token, line) pairs; comments are skipped."""
+    tokens: list[tuple[str, int]] = []
+    i = 0
+    n = len(text)
+    lineno = 1
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            lineno += 1
+            i += 1
+            continue
+        if c.isspace():
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            if j == -1:
+                break
+            i = j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j == -1:
+                break
+            lineno += text.count("\n", i, j)
+            i = j + 2
+            continue
+        if c in _TS_QUOTES:
+            start_line = lineno
+            j = i + 1
+            while j < n:
+                ch = text[j]
+                if ch == "\\":
+                    if j + 1 < n and text[j + 1] == "\n":
+                        lineno += 1
+                    j += 2
+                    continue
+                if ch == c:
+                    j += 1
+                    break
+                if ch == "\n":
+                    lineno += 1
+                j += 1
+            tokens.append((text[i:j], start_line))
+            i = j
+            continue
+        if _ts_ident_start(c):
+            j = i + 1
+            while j < n and _ts_ident_part(text[j]):
+                j += 1
+            tokens.append((text[i:j], lineno))
+            i = j
+            continue
+        if c.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._"):
+                j += 1
+            tokens.append((text[i:j], lineno))
+            i = j
+            continue
+        tokens.append((c, lineno))
+        i += 1
+    return tokens
+
+
+def _ts_name_token(tok: str) -> bool:
+    if not tok:
+        return False
+    if tok[0] in _TS_QUOTES:
+        return len(tok) >= 2 and tok[-1] == tok[0]
+    if tok.isdigit():
+        return True
+    if not _ts_ident_start(tok[0]):
+        return False
+    return all(_ts_ident_part(ch) for ch in tok[1:])
+
+
+def _ts_string_token(tok: str) -> bool:
+    return len(tok) >= 2 and tok[0] in _TS_QUOTES and tok[-1] == tok[0]
+
+
+def _unquote(tok: str) -> str:
+    if _ts_string_token(tok):
+        inner = tok[1:-1]
+        return inner.replace("\\'", "'").replace('\\"', '"').replace("\\\\", "\\")
+    return tok
+
+
+def _ts_parse_object_members(tokens: list[tuple[str, int]], start: int) -> tuple[list[str], int]:
+    """Parse object/interface members after an opening brace; return field names + next index."""
+    fields: list[str] = []
+    i = start
+    n = len(tokens)
+    brace = 1
+    paren = 0
+    bracket = 0
+    at_member_start = True
+    while i < n and brace > 0:
+        tok = tokens[i][0]
+        if tok == "{":
+            brace += 1
+            i += 1
+            continue
+        if tok == "}":
+            brace -= 1
+            i += 1
+            if brace == 0:
+                break
+            if brace == 1 and paren == 0 and bracket == 0:
+                at_member_start = True
+            continue
+        if tok == "(":
+            paren += 1
+            i += 1
+            continue
+        if tok == ")":
+            paren = max(0, paren - 1)
+            i += 1
+            continue
+        if tok == "[":
+            if brace == 1 and paren == 0 and bracket == 0 and at_member_start:
+                j = i + 1
+                inner = 1
+                while j < n and inner:
+                    t = tokens[j][0]
+                    if t == "[":
+                        inner += 1
+                    elif t == "]":
+                        inner -= 1
+                    j += 1
+                k = j
+                if k < n and tokens[k][0] == ":":
+                    at_member_start = False
+                i = j
+                continue
+            bracket += 1
+            i += 1
+            continue
+        if tok == "]":
+            bracket = max(0, bracket - 1)
+            i += 1
+            continue
+        if brace == 1 and paren == 0 and bracket == 0:
+            if tok in (";", ","):
+                at_member_start = True
+                i += 1
+                continue
+            if at_member_start:
+                if tok in (
+                    "readonly",
+                    "public",
+                    "private",
+                    "protected",
+                    "abstract",
+                    "static",
+                    "declare",
+                    "override",
+                    "accessor",
+                ):
+                    i += 1
+                    continue
+                if tok == "new" and i + 1 < n and tokens[i + 1][0] == "(":
+                    at_member_start = False
+                    i += 1
+                    continue
+                if _ts_name_token(tok):
+                    name = _unquote(tok)
+                    k = i + 1
+                    if k < n and tokens[k][0] == "?":
+                        k += 1
+                    if k < n and tokens[k][0] == ":":
+                        fields.append(name)
+                    at_member_start = False
+                    i += 1
+                    continue
+                at_member_start = False
+                i += 1
+                continue
+        i += 1
+    return fields, i
+
+
+def _extract_ts_imports(tokens: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """Return (module_specifier, line) pairs for static imports / re-exports."""
+    imports: list[tuple[str, int]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        val, lineno = tokens[i]
+        if val == "import":
+            j = i + 1
+            if j < n and tokens[j][0] == "type":
+                j += 1
+            if j < n and _ts_string_token(tokens[j][0]):
+                imports.append((_unquote(tokens[j][0]), tokens[j][1] or lineno))
+                i = j + 1
+                continue
+            k = j
+            while k < n and tokens[k][0] != ";":
+                t = tokens[k][0]
+                if t == "from":
+                    if k + 1 < n and _ts_string_token(tokens[k + 1][0]):
+                        imports.append((_unquote(tokens[k + 1][0]), tokens[k + 1][1] or lineno))
+                    break
+                if t == "require" and k + 2 < n and tokens[k + 1][0] == "(" and _ts_string_token(tokens[k + 2][0]):
+                    imports.append((_unquote(tokens[k + 2][0]), tokens[k + 2][1] or lineno))
+                    break
+                k += 1
+            i = k + 1
+            continue
+        if val == "export":
+            j = i + 1
+            if j < n and tokens[j][0] == "type":
+                j += 1
+            if j < n and tokens[j][0] in ("{", "*"):
+                k = j + 1
+                while k < n and tokens[k][0] not in ("from", ";"):
+                    k += 1
+                if k < n and tokens[k][0] == "from" and k + 1 < n and _ts_string_token(tokens[k + 1][0]):
+                    imports.append((_unquote(tokens[k + 1][0]), tokens[k + 1][1] or lineno))
+                    i = k + 2
+                    continue
+            i += 1
+            continue
+        i += 1
+    return imports
+
+
+def _extract_typescript(content: str) -> tuple[set[str], list[str], list[tuple[str, int]]]:
+    """Extract interface/type-alias fields, symbols, and module imports from TypeScript."""
+    tokens = _ts_tokens(content)
+    n = len(tokens)
+    fields: set[str] = set()
+    symbols: list[str] = []
+    i = 0
+    while i < n:
+        tok = tokens[i][0]
+        if tok == "interface":
+            if i + 1 < n and _ts_name_token(tokens[i + 1][0]):
+                name = _unquote(tokens[i + 1][0])
+                symbols.append(f"interface {name}")
+                j = i + 2
+                while j < n and tokens[j][0] not in ("{", ";", "}"):
+                    j += 1
+                if j < n and tokens[j][0] == "{":
+                    members, k = _ts_parse_object_members(tokens, j + 1)
+                    fields.update(members)
+                    i = k
+                    continue
+        elif tok == "type":
+            if i + 1 < n and _ts_name_token(tokens[i + 1][0]):
+                name = _unquote(tokens[i + 1][0])
+                k = i + 2
+                if k < n and tokens[k][0] == "=" and k + 1 < n and tokens[k + 1][0] == "{":
+                    members, k2 = _ts_parse_object_members(tokens, k + 2)
+                    fields.update(members)
+                    symbols.append(f"type {name}")
+                    i = k2
+                    continue
+        i += 1
+    return fields, sorted(set(symbols)), _extract_ts_imports(tokens)
+
+
+def _is_typescript_test_path(norm: str) -> bool:
+    name = Path(norm).name.lower()
+    lowered = norm.lower()
+    return (
+        name.startswith("test_")
+        or ".test." in name
+        or ".spec." in name
+        or "/tests/" in f"/{lowered}"
+        or "/__tests__/" in f"/{lowered}"
+    )
+
+
+def _resolve_ts_module(specifier: str, importer_path: str, available_paths: set[str]) -> str | None:
+    """Resolve a relative TypeScript module specifier against known scanned paths."""
+    if not specifier.startswith("."):
+        return None
+    specifier = specifier.replace("\\", "/")
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(importer_path), specifier))
+    candidates: list[str] = [base]
+    stem, ext = posixpath.splitext(base)
+    if ext == ".js":
+        candidates.extend([stem + ".ts", stem + ".tsx", stem + ".d.ts"])
+    elif ext == ".jsx":
+        candidates.append(stem + ".tsx")
+    elif ext == ".mjs":
+        candidates.append(stem + ".mts")
+    elif ext == ".cjs":
+        candidates.append(stem + ".cts")
+    elif not ext:
+        for e in (".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".json"):
+            candidates.append(base + e)
+        for e in (".ts", ".tsx", ".d.ts", ".mts", ".cts"):
+            candidates.append(base + "/index" + e)
+    for candidate in candidates:
+        if candidate in available_paths:
+            return candidate
+    return None
+
+
+def _is_openapi_v31(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    version = data.get("openapi", "")
+    return str(version).strip().startswith(_OPENAPI_V31_PREFIX)
+
+
+def _openapi_components_schemas(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    components = data.get("components")
+    if not isinstance(components, dict):
+        return {}
+    schemas = components.get("schemas")
+    return schemas if isinstance(schemas, dict) else {}
+
+
+def _json_pointer_escape(part: str) -> str:
+    return part.replace("~", "~0").replace("/", "~1")
+
+
+def _openapi_component_id(norm: str, schema_name: str) -> str:
+    return f"{norm}#/components/schemas/{_json_pointer_escape(schema_name)}"
+
+
+def _schema_name_for_binding(schema_id: str) -> str:
+    marker = "#/components/schemas/"
+    if marker in schema_id:
+        leaf = schema_id.rsplit("/", 1)[-1]
+        return leaf.replace("~1", "/").replace("~0", "~")
+    return Path(schema_id).name
+
+
+def _as_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp_criticality(value: float) -> float:
+    return max(0.1, min(1.0, value))
+
+
+def _clean_comment_value(raw: str) -> str:
+    value = raw.strip().strip("#").strip()
+    if value.endswith("*/"):
+        value = value[:-2].rstrip()
+    return value.strip()
+
+
 def _extract_owner_and_criticality(text: str, default_kind: str) -> tuple[str, float]:
     owner = "platform-core" if default_kind != "test_suite" else "qa-automation"
     criticality = 0.8 if default_kind == "schema_contract" else 0.65
     for line in text.splitlines()[:25]:
         low = line.lower()
         if "owner:" in low:
-            owner = line.split(":", 1)[1].strip().strip("#").strip()
+            owner = _clean_comment_value(line.split(":", 1)[1])
         if "criticality:" in low:
-            raw = line.split(":", 1)[1].strip().strip("#").strip()
+            raw = _clean_comment_value(line.split(":", 1)[1])
             try:
                 criticality = max(0.1, min(1.0, float(raw)))
             except ValueError:
@@ -221,7 +592,7 @@ def _extract_owner_and_criticality(text: str, default_kind: str) -> tuple[str, f
 
 
 def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
-    """Scan in-memory source files into a versioned dependency KG + SCC condensation."""
+    """Scan in-memory Python, TypeScript, JSON Schema, OpenAPI v3.1, and config sources into a KG + SCC condensation."""
     nodes: dict[str, DependencyNode] = {}
     edges: list[DependencyEdge] = []
     module_to_path: dict[str, str] = {}
@@ -257,6 +628,21 @@ def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
             )
             nodes[norm].fields = sorted(visitor.field_refs)
             # Stash imports temporarily via attribute-free lookup
+        elif norm.endswith(_TS_EXTENSIONS):
+            is_test = _is_typescript_test_path(norm)
+            kind = "test_suite" if is_test else "typescript_module"
+            owner, crit = _extract_owner_and_criticality(content, kind)
+            if is_test:
+                crit = max(crit, 0.75)
+            ts_fields, ts_symbols, _ts_imports = _extract_typescript(content)
+            nodes[norm] = DependencyNode(
+                node_id=norm,
+                kind=kind,
+                owner=owner,
+                criticality=round(crit, 3),
+                fields=sorted(ts_fields),
+                symbols=sorted(set(ts_symbols)),
+            )
         elif norm.endswith(".json"):
             try:
                 data = json.loads(content)
@@ -266,19 +652,61 @@ def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
                 isinstance(data, dict)
                 and any(k in data for k in ("properties", "openapi", "$schema", "components"))
             )
-            kind = "schema_contract" if is_schema else "config"
-            owner = str(data.get("x-owner") or data.get("owner") or "api-contracts") if isinstance(data, dict) else "api-contracts"
-            crit = float(data.get("x-criticality", 0.9 if is_schema else 0.6)) if isinstance(data, dict) else 0.6
-            fields = _collect_json_fields(data)
-            schema_fields[norm] = fields
-            nodes[norm] = DependencyNode(
-                node_id=norm,
-                kind=kind,
-                owner=owner,
-                criticality=round(max(0.1, min(1.0, crit)), 3),
-                fields=sorted(fields),
-                symbols=sorted(data.get("required", [])) if isinstance(data, dict) else [],
+            base_kind = "schema_contract" if is_schema else "config"
+            doc_owner = (
+                str(data.get("x-owner") or data.get("owner") or "api-contracts")
+                if isinstance(data, dict)
+                else "api-contracts"
             )
+            default_crit = 0.9 if is_schema else 0.6
+            doc_crit = (
+                _as_float(data.get("x-criticality", default_crit), default_crit)
+                if isinstance(data, dict)
+                else default_crit
+            )
+
+            openapi_schemas = _openapi_components_schemas(data) if _is_openapi_v31(data) else {}
+            if openapi_schemas:
+                for schema_name in sorted(openapi_schemas):
+                    schema_obj = openapi_schemas[schema_name]
+                    schema_id = _openapi_component_id(norm, schema_name)
+                    fields: set[str] = set()
+                    schema_owner = doc_owner
+                    schema_crit = doc_crit
+                    required: list[str] = []
+                    title = schema_name
+                    if isinstance(schema_obj, dict):
+                        fields = _collect_json_fields(schema_obj)
+                        schema_owner = str(schema_obj.get("x-owner") or schema_obj.get("owner") or doc_owner)
+                        schema_crit = _as_float(schema_obj.get("x-criticality", doc_crit), doc_crit)
+                        req_raw = schema_obj.get("required", [])
+                        if isinstance(req_raw, list):
+                            required = [str(x) for x in req_raw]
+                        title = str(schema_obj.get("title") or schema_name)
+                    schema_crit = _clamp_criticality(schema_crit)
+                    symbols = sorted(set(required + [title]))
+                    nodes[schema_id] = DependencyNode(
+                        node_id=schema_id,
+                        kind="schema_contract",
+                        owner=schema_owner,
+                        criticality=round(schema_crit, 3),
+                        fields=sorted(fields),
+                        symbols=symbols,
+                    )
+                    schema_fields[schema_id] = fields
+            else:
+                fields = _collect_json_fields(data)
+                schema_fields[norm] = fields
+                req_raw = data.get("required", []) if isinstance(data, dict) else []
+                symbols = [str(x) for x in req_raw] if isinstance(req_raw, list) else []
+                nodes[norm] = DependencyNode(
+                    node_id=norm,
+                    kind=base_kind,
+                    owner=doc_owner,
+                    criticality=round(_clamp_criticality(doc_crit), 3),
+                    fields=sorted(fields),
+                    symbols=sorted(symbols),
+                )
 
     # Second pass: resolve Python imports, dynamic calls, and schema bindings
     for rel_path in sorted(files):
@@ -335,7 +763,47 @@ def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
 
             # Bind Python modules to JSON schemas when they reference schema filenames or >=2 schema fields
             for schema_id, s_fields in sorted(schema_fields.items()):
-                schema_stem = Path(schema_id).name
+                schema_stem = _schema_name_for_binding(schema_id)
+                shared = sorted(set(nodes[norm].fields).intersection(s_fields))
+                if schema_stem in content or len(shared) >= 1:
+                    edges.append(
+                        DependencyEdge(
+                            source=norm,
+                            target=schema_id,
+                            relation="binds_schema",
+                            kind="deterministic",
+                            weight=0.95,
+                            evidence=f"{norm} binds {schema_stem} via fields {shared}",
+                            fields_touched=shared,
+                        )
+                    )
+        elif norm.endswith(_TS_EXTENSIONS):
+            _ts_fields, _ts_symbols, ts_imports = _extract_typescript(content)
+            seen_targets: set[tuple[str, str, str]] = set()
+            available_paths = set(nodes.keys())
+            source_relation = "tests" if nodes[norm].kind == "test_suite" else "imports"
+
+            for specifier, lineno in ts_imports:
+                target = _resolve_ts_module(specifier, norm, available_paths)
+                if target and target != norm:
+                    key = (norm, target, "imports")
+                    if key not in seen_targets:
+                        seen_targets.add(key)
+                        shared = sorted(set(nodes[norm].fields).intersection(nodes[target].fields))
+                        edges.append(
+                            DependencyEdge(
+                                source=norm,
+                                target=target,
+                                relation=source_relation,
+                                kind="deterministic",
+                                weight=0.9 if nodes[norm].kind != "test_suite" else 0.8,
+                                evidence=f"{norm}:{lineno} imports {specifier}",
+                                fields_touched=shared,
+                            )
+                        )
+
+            for schema_id, s_fields in sorted(schema_fields.items()):
+                schema_stem = _schema_name_for_binding(schema_id)
                 shared = sorted(set(nodes[norm].fields).intersection(s_fields))
                 if schema_stem in content or len(shared) >= 1:
                     edges.append(
@@ -357,7 +825,7 @@ def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
             {
                 e.source
                 for e in edges
-                if e.target == schema_id and e.kind == "deterministic" and nodes[e.source].kind == "python_module"
+                if e.target == schema_id and e.kind == "deterministic" and nodes[e.source].kind in _SOURCE_MODULE_KINDS
             }
         )
         related_tests = sorted(
@@ -370,9 +838,13 @@ def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
             }
         )
         members = sorted(set(bound_modules + [schema_id] + related_tests))
-        if len(members) >= 3:
+        bound_fields = [set(nodes[m].fields) for m in bound_modules]
+        consumers_share_schema = bool(
+            set(schema_fields[schema_id]).intersection(set().union(*bound_fields)) if bound_fields else False
+        )
+        if len(members) >= 3 or consumers_share_schema:
             shared = sorted(
-                set.intersection(*(set(nodes[m].fields) for m in bound_modules))
+                set.intersection(*bound_fields)
             ) if bound_modules else sorted(schema_fields[schema_id])
             if not shared:
                 shared = sorted(schema_fields[schema_id])[:4]
@@ -430,7 +902,7 @@ def scan_sources(files: dict[str, str], seed: int = 42) -> DependencyGraph:
 
 
 def scan_workspace(root: str | Path, seed: int = 42) -> DependencyGraph:
-    """Scan .py and .json files under root into a DependencyGraph."""
+    """Scan .py, .json, .ts, .tsx, .mts, .cts, and .d.ts files under root into a DependencyGraph."""
     root_path = Path(root).resolve()
     files: dict[str, str] = {}
     for path in sorted(root_path.rglob("*")):
@@ -438,7 +910,7 @@ def scan_workspace(root: str | Path, seed: int = 42) -> DependencyGraph:
             continue
         if any(part.startswith(".") or part in {"__pycache__", "node_modules", "dist", "build"} for part in path.parts):
             continue
-        if path.suffix in {".py", ".json"}:
+        if path.suffix in {".py", ".json", ".ts", ".tsx", ".mts", ".cts"}:
             rel = path.relative_to(root_path).as_posix()
             files[rel] = path.read_text(encoding="utf-8", errors="replace")
     return scan_sources(files, seed=seed)
