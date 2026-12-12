@@ -1,0 +1,11 @@
+{
+  "name": "butterfly-effect",
+  "version": "0.1.0",
+  "description": "One small change. A whole lot of consequences. Neurosymbolic dependency impact, SCC condensation, and causal sensitivity analysis.",
+  "author": {
+    "name": "Himanshu Tripathi"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/himanshu5trpth/butterfly-effect",
+  "skills": "./skills/"
+}

@@ -1,0 +1,16 @@
+{
+  "name": "butterfly-effect-marketplace",
+  "owner": {
+    "name": "Himanshu Tripathi"
+  },
+  "plugins": [
+    {
+      "name": "butterfly-effect",
+      "source": "./",
+      "description": "Neurosymbolic dependency impact, Tarjan SCC condensation, JointDependency hypergraphs, and do-calculus causal sensitivity.",
+      "version": "0.1.0",
+      "category": "developer-tools",
+      "tags": ["impact-analysis", "causal-inference", "dependency-graph", "mcp"]
+    }
+  ]
+}

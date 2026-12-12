@@ -1,0 +1,15 @@
+{
+  "name": "butterfly-effect-antigravity",
+  "owner": {
+    "name": "Himanshu Tripathi"
+  },
+  "plugins": [
+    {
+      "name": "butterfly-effect",
+      "version": "0.1.0",
+      "description": "One small change. A whole lot of consequences. Neurosymbolic dependency impact and causal sensitivity analysis.",
+      "source": "./",
+      "skills": ["./skills/butterfly", "./skills/butterfly-effect"]
+    }
+  ]
+}

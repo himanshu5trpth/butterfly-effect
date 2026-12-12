@@ -1,0 +1,26 @@
+$ butterfly --no-color doctor
+Butterfly Effect v0.1.0 — Doctor Check: HEALTHY
+Python 3.11.18 | Core: stdlib-only | Status: ready to tip dominoes.
+
+$ butterfly --no-color demo
+Tipping the first domino in the built-in billing fixture...
+[1;36mBUTTERFLY EFFECT // RIPPLE & CAUSAL SENSITIVITY DOSSIER[0m
+[2mOne small change. A whole lot of consequences.[0m
+
+[SCAN] Graph kg-908d6683d863 | Nodes: 7 | Edges: 11 | SCC Cycles: 1 | JointDependencies: 1
+[33m  [SCC CYCLE] services/billing_api.py <-> services/quota_engine.py[0m
+
+[31m[BLAST RADIUS] Target: services/billing_api.py (field=user_tier) | Score: 1.00 | Exposed: 6[0m
+  Affected Owners : api-contracts, developer-experience, integrations, platform-limits, qa-automation
+  Required Tests  : tests/test_billing_contract.py, tests/test_quota_cycle.py
+[35m  [JOINT BREAK] joint:billing_schema (contracts/billing_schema.json) -> contracts/billing_schema.json, plugins/legacy_exporter.py, services/billing_api.py, services/quota_engine.py, tests/test_billing_contract.py, tests/test_quota_cycle.py[0m
+[33m  [UNVERIFIED] services/billing_api.py -> plugins/legacy_exporter.py (services/billing_api.py:9 dynamic importlib.import_module (unverified))[0m
+[33m  [UNVERIFIED] services/billing_api.py -> services/quota_engine.py (services/billing_api.py:9 dynamic importlib.import_module (unverified))[0m
+
+[1;34m[WHAT IF?] Mode: CAUSAL_INTERVENTION_VERIFIED[0m
+  do(schema_rename=1.0) -> incident_risk | ATE: 0.7851 | Back-door identified: True
+  Placebo drift: -0.00125 | Robust to hidden confounding: True
+
+[1;31m[BRAKE PEDAL] BRAKE_ENGAGED[0m
+  Reason    : Risk score 1.00 exceeds threshold 0.70 with 2 unverified edge(s) and 0 unrun required test(s).
+  Receipts  : precision=1.0 recall=1.0 f1=1.0

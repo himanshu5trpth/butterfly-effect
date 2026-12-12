@@ -1,0 +1,29 @@
+{
+  "treatment": "schema_rename",
+  "outcome": "incident_risk",
+  "adjustment_set": ["api_coupling", "test_coverage_gap"],
+  "parents": {
+    "api_coupling": [],
+    "test_coverage_gap": ["api_coupling"],
+    "schema_rename": ["api_coupling", "test_coverage_gap"],
+    "cycle_amplification": ["schema_rename", "api_coupling"],
+    "incident_risk": ["schema_rename", "cycle_amplification", "test_coverage_gap"]
+  },
+  "weights": {
+    "test_coverage_gap": {"api_coupling": 0.4},
+    "schema_rename": {"api_coupling": 0.35, "test_coverage_gap": 0.25},
+    "cycle_amplification": {"schema_rename": 0.65, "api_coupling": 0.45},
+    "incident_risk": {
+      "schema_rename": 0.42,
+      "cycle_amplification": 0.55,
+      "test_coverage_gap": 0.30
+    }
+  },
+  "intercepts": {
+    "api_coupling": 0.5,
+    "test_coverage_gap": 0.2,
+    "schema_rename": 0.0,
+    "cycle_amplification": 0.1,
+    "incident_risk": 0.05
+  }
+}

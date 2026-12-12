@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "butterfly-effect"
+version = "0.1.0"
+description = "One small change. A whole lot of consequences. Neurosymbolic dependency impact, SCC condensation, and causal sensitivity analysis."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+    {name = "Himanshu Tripathi"}
+]
+keywords = [
+    "neurosymbolic-ai",
+    "impact-analysis",
+    "causal-inference",
+    "dependency-graph",
+    "mcp",
+    "agent-skills"
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence"
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+butterfly = "butterfly_effect.cli:main"
+butterfly-effect = "butterfly_effect.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
